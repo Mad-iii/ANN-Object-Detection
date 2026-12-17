@@ -6,9 +6,11 @@ Author : Generated for VSCode / Python 3.9+
 
 HOW IT WORKS (high level):
   1. OpenCV reads one frame at a time from the video/webcam.
-  2. Every N frames, YOLOv8 detects objects in a downscaled copy of that frame.
-  3. DeepSORT receives those detections and assigns each object a unique Track ID
-     that persists across frames — even when the object is briefly not detected.
+  2. Every N frames, YOLOv8 detects objects in a downscaled copy of that frame and
+     DeepSORT is stepped with those detections. It assigns each object a unique Track ID
+     that persists across detections — even when the object is briefly not detected.
+  3. On the frames in between, each box is moved forward using the tracker's velocity
+     estimate (tracking.py). Nothing heavy is re-run.
   4. The bounding boxes are scaled back up to the original resolution and drawn
      on the full-quality frame before displaying fullscreen.
 
@@ -24,6 +26,8 @@ Usage  :
 
 # ── Standard library imports ────────────────────────────────────────────────
 import argparse          # for command-line argument parsing
+import contextlib        # for the narrow torch.load workaround below
+import os                # for the CPU count
 import time              # for FPS timing
 import sys               # for sys.exit() on errors
 from pathlib import Path # for extracting filename from path
@@ -34,7 +38,8 @@ import numpy as np       # NumPy — array operations (colour palette, frame mat
 from ultralytics import YOLO                              # YOLOv8 detection model
 from deep_sort_realtime.deepsort_tracker import DeepSort  # multi-object tracker
 import torch
-torch.set_num_threads(8)   # limit PyTorch CPU threads to avoid system overload
+
+from tracking import TrackView, class_colour, label_origin, max_age_cycles
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -58,21 +63,12 @@ FONT            = cv2.FONT_HERSHEY_SIMPLEX   # OpenCV font used for all text
 DISPLAY_W       = 1280           # legacy constant (kept for reference; window is fullscreen)
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# COLOUR PALETTE
-# Pre-generate 300 distinct bright colours, one per class/track.
-# Using a fixed seed (42) means colours are the same every run.
-# ──────────────────────────────────────────────────────────────────────────────
-_RNG    = np.random.default_rng(42)
-PALETTE = _RNG.integers(80, 255, size=(300, 3)).tolist()
-# Values range 80–255 to avoid very dark colours that are hard to see on video.
-
 
 # ──────────────────────────────────────────────────────────────────────────────
 # ARGUMENT PARSING
 # Lets the user control behaviour from the terminal without editing the code.
 # ──────────────────────────────────────────────────────────────────────────────
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="YOLOv8 + DeepSORT real-time tracker")
 
     p.add_argument("--source", default="0",
@@ -95,19 +91,19 @@ def parse_args() -> argparse.Namespace:
 
     p.add_argument("--skip", type=int, default=9,
                    help="Skip N frames between YOLO detections (default: 9)")
-    # With skip=9, YOLO runs every 10th frame.
-    # DeepSORT still updates every frame using Kalman filter prediction,
-    # so boxes remain smooth even without a new detection.
+    # With skip=9, YOLO runs every 10th frame. DeepSORT is stepped on those frames only; on the
+    # frames in between each box is moved forward using the tracker's velocity estimate.
 
     p.add_argument("--proc-width", type=int, default=DEFAULT_PROC_W,
                    help=f"Resize width before inference for speed (default: {DEFAULT_PROC_W})")
     # The frame is downscaled to this width before passing to YOLO.
     # Bounding box coordinates are then scaled back up for display.
-    # This is the biggest performance lever: 960→640 nearly doubles FPS on CPU.
+    # Note: YOLO itself always runs at 640 (imgsz in detect_objects), so this mainly changes the
+    # resize cost and the size of the crops DeepSORT embeds; it is not a big speed lever.
 
     p.add_argument("--save", action="store_true",
                    help="Save annotated output to output.mp4")
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -148,100 +144,89 @@ def detect_objects(frame: np.ndarray,
     results = model.predict(frame, conf=conf, iou=iou,
                             imgsz=640, verbose=False, stream=False)[0]
 
-    detections = []
-    for box in results.boxes:
-        # box.xyxy gives [x_top_left, y_top_left, x_bottom_right, y_bottom_right]
-        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-        w, h            = x2 - x1, y2 - y1      # convert to width/height for DeepSORT
-        conf_score      = float(box.conf[0])      # confidence score 0.0–1.0
-        class_id        = int(box.cls[0])          # numeric class index (e.g. 0 = person)
-        class_name      = model.names[class_id]   # human-readable name (e.g. "person")
-        detections.append(([x1, y1, w, h], conf_score, class_name))
-
-    return detections
+    # Read all boxes at once (one array copy) instead of calling .tolist() three times per box.
+    boxes = results.boxes
+    if len(boxes) == 0:
+        return []
+    xyxy  = boxes.xyxy.cpu().numpy()
+    confs = boxes.conf.cpu().numpy()
+    clses = boxes.cls.cpu().numpy().astype(int)
+    return [([float(x1), float(y1), float(x2 - x1), float(y2 - y1)],   # [left, top, width, height]
+             float(c), model.names[k])
+            for (x1, y1, x2, y2), c, k in zip(xyxy, confs, clses)]
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # DRAW TRACKS
 # Renders each confirmed track's bounding box and label onto the frame.
 # ──────────────────────────────────────────────────────────────────────────────
-def draw_tracks(frame: np.ndarray,
-                tracks: list,
-                class_names: dict,
-                sx: float = 1.0,
-                sy: float = 1.0) -> np.ndarray:
+def draw_tracks(frame: np.ndarray, tracks: list) -> np.ndarray:
     """
-    Draw bounding boxes and labels for all confirmed tracks.
-
-    sx, sy — scale factors to convert from inference resolution back to the
-             full-resolution frame where we're drawing.
-             e.g. if inference was at 960px wide and display is 3840px wide,
-             sx = 3840/960 = 4.0 so every x coordinate is multiplied by 4.
+    Draw bounding boxes and labels. `tracks` is a list of tracking.DrawTrack whose boxes are
+    already in full-resolution pixel coordinates (see TrackView.boxes).
     """
-    for track in tracks:
-        # DeepSORT tracks go through three states:
-        #   Tentative → needs n_init (3) consecutive detections to be confirmed
-        #   Confirmed → actively being tracked and displayed
-        #   Deleted   → removed after MAX_AGE frames without a detection
-        # We only draw confirmed tracks to avoid phantom boxes.
-        if not track.is_confirmed():
-            continue
+    # ── Scale-aware font / thickness ─────────────────────────────────────────
+    # At 1280px wide: scale_f = 1.0 → font_scale 0.55, thickness 2
+    # At 3840px wide: scale_f = 3.0 → font_scale 1.65, thickness 6
+    scale_f    = max(1.0, frame.shape[1] / 1280)
+    font_scale = round(0.55 * scale_f, 2)
+    box_thick  = max(2, int(2 * scale_f))    # bounding box line thickness
+    txt_thick  = max(1, int(1.5 * scale_f))  # text stroke thickness
+    pad        = max(4, int(6 * scale_f))    # padding inside label background
 
-        track_id = track.track_id   # unique integer ID for this object's lifetime
-        ltrb     = track.to_ltrb()  # Kalman-predicted box: [Left, Top, Right, Bottom]
+    for tr in tracks:
+        x1, y1, x2, y2 = tr.ltrb
 
-        # Scale coordinates from the small inference frame back to full resolution
-        x1 = int(ltrb[0] * sx)
-        y1 = int(ltrb[1] * sy)
-        x2 = int(ltrb[2] * sx)
-        y2 = int(ltrb[3] * sy)
+        # Same class always gets the same colour, in every run (see tracking.class_colour).
+        colour = class_colour(tr.class_name)
 
-        # Retrieve class name and confidence stored by DeepSORT when it matched
-        # the detection. Guard against None — DeepSORT sets these to None for
-        # tracks that were not matched in the current frame (Kalman-predicted only).
-        det_class = (track.det_class
-                     if hasattr(track, "det_class") and track.det_class is not None
-                     else "object")
-        conf      = (float(track.det_conf)
-                     if hasattr(track, "det_conf") and track.det_conf is not None
-                     else 0.0)
-
-        # ── Scale-aware font / thickness ────────────────────────────────────
-        # At 1280px wide: scale_f = 1.0 → font_scale 0.55, thickness 2
-        # At 3840px wide: scale_f = 3.0 → font_scale 1.65, thickness 6
-        # This ensures text stays readable regardless of frame resolution.
-        scale_f    = max(1.0, frame.shape[1] / 1280)
-        font_scale = round(0.55 * scale_f, 2)
-        box_thick  = max(2, int(2 * scale_f))    # bounding box line thickness
-        txt_thick  = max(1, int(1.5 * scale_f))  # text stroke thickness
-        pad        = max(4, int(6 * scale_f))    # padding inside label background
-
-        # ── Consistent colour per class ──────────────────────────────────────
-        # hash() converts the class name string to a number, then we wrap it
-        # into the palette range. Same class always gets the same colour.
-        colour_idx = hash(det_class) % len(PALETTE)
-        colour     = tuple(PALETTE[colour_idx])
-
-        # ── Bounding box ─────────────────────────────────────────────────────
         cv2.rectangle(frame, (x1, y1), (x2, y2), colour, box_thick)
 
         # ── Label: measure text size first, then draw background behind it ───
-        label = f"ID:{track_id}  {det_class}  {conf:.0%}"
-        # getTextSize returns the pixel width/height of the rendered text
+        label = f"ID:{tr.track_id}  {tr.class_name}  {tr.conf:.0%}"
         (tw, th), baseline = cv2.getTextSize(label, FONT, font_scale, txt_thick)
-        # Draw filled rectangle as label background (thickness -1 = filled)
-        cv2.rectangle(frame,
-                      (x1, y1 - th - baseline - pad),   # top-left of background
-                      (x1 + tw + pad, y1),               # bottom-right of background
-                      colour, -1)
-
-        # ── Label text (black on coloured background) ─────────────────────────
-        cv2.putText(frame, label,
-                    (x1 + pad // 2, y1 - baseline - pad // 2),
+        top = label_origin(y1, th, baseline, pad)          # stays on screen at the frame's top edge
+        cv2.rectangle(frame, (x1, top), (x1 + tw + pad, top + th + baseline + pad), colour, -1)
+        cv2.putText(frame, label, (x1 + pad // 2, top + th + pad // 2),
                     FONT, font_scale, (0, 0, 0), txt_thick, cv2.LINE_AA)
-        # cv2.LINE_AA = anti-aliased rendering for smooth text edges
 
     return frame
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# TRACKER FACTORY
+# ──────────────────────────────────────────────────────────────────────────────
+@contextlib.contextmanager
+def _bundled_weights_loadable():
+    """deep-sort-realtime ships its MobileNet weights in the pre-1.6 pickle format. PyTorch 2.6+
+    refuses to load that by default (weights_only=True), so DeepSort(embedder="mobilenet") crashed at
+    startup on any fresh install. The file is part of the installed package, not user input, so
+    loading it normally is fine. Applied only while the tracker is being constructed."""
+    original = torch.load
+    torch.load = lambda *a, **k: original(*a, **{**k, "weights_only": False})
+    try:
+        yield
+    finally:
+        torch.load = original
+
+
+def make_tracker(skip: int) -> DeepSort:
+    """
+    DeepSORT combines two ideas:
+      1. Kalman Filter  — predicts where each object WILL be next step and supplies its velocity
+      2. Appearance Embedding (MobileNet) — a visual fingerprint of each crop, so the same
+         person/car is re-identified even after being briefly occluded.
+    It is stepped once per YOLO run, so n_init=2 means "seen in two detection runs" and the
+    lost-track limit is converted from frames to runs.
+    """
+    with _bundled_weights_loadable():
+        return DeepSort(
+            max_age  = max_age_cycles(MAX_AGE, skip),
+            n_init   = 2,
+            embedder = EMBEDDER,
+            half     = False,    # FP16 half-precision — set True if you have a CUDA GPU
+            bgr      = True,     # our frames are BGR (OpenCV default, not RGB)
+        )
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -295,6 +280,7 @@ def draw_hud(frame: np.ndarray,
 # ──────────────────────────────────────────────────────────────────────────────
 def main():
     args = parse_args()
+    torch.set_num_threads(max(1, min(8, os.cpu_count() or 1)))   # never more threads than cores
 
     # ── Resolve video source ──────────────────────────────────────────────────
     # If --source is a digit string (e.g. "0"), treat it as a webcam index.
@@ -331,20 +317,8 @@ def main():
     model = load_model(args.model)
 
     # ── Initialise DeepSORT tracker ───────────────────────────────────────────
-    # DeepSORT combines two ideas:
-    #   1. Kalman Filter  — predicts where each object WILL be next frame
-    #                       (handles gaps when YOLO misses a detection)
-    #   2. Appearance Embedding (MobileNet) — extracts a visual fingerprint
-    #                       from each crop so the same person/car is re-identified
-    #                       even after being briefly occluded.
-    tracker = DeepSort(
-        max_age  = MAX_AGE,  # delete track after this many frames without a match
-        n_init   = 3,        # require 3 consecutive detections before confirming a track
-                             # (filters out one-frame false positives)
-        embedder = EMBEDDER, # MobileNet extracts appearance features from each crop
-        half     = False,    # FP16 half-precision — set True if you have a CUDA GPU
-        bgr      = True,     # our frames are BGR (OpenCV default, not RGB)
-    )
+    tracker = make_tracker(args.skip)
+    view    = TrackView(sx=frame_w / proc_w, sy=frame_h / proc_h)   # inference px → full-res px
     print("[INFO] DeepSORT tracker initialised")
     print("[INFO] Press  Q  to quit\n")
 
@@ -358,7 +332,7 @@ def main():
     frame_idx         = 0      # total frames read so far
     fps_timer         = time.perf_counter()
     fps_smooth        = 0.0    # exponential moving average of FPS
-    cached_detections = []     # last YOLO detections, reused on skipped frames
+    last_det_idx      = 0      # frame index of the most recent YOLO run
 
     # ── Main processing loop ──────────────────────────────────────────────────
     while True:
@@ -384,34 +358,21 @@ def main():
         fps_timer  = now
         fps_smooth = 0.9 * fps_smooth + 0.1 * (1.0 / max(elapsed, 1e-6))
 
-        # ── Downscale frame for fast inference ────────────────────────────────
-        # Running YOLO on 3840×2160 is ~16x slower than on 960×540.
-        # INTER_LINEAR is a good balance between speed and quality for downscaling.
-        small = cv2.resize(frame, (proc_w, proc_h), interpolation=cv2.INTER_LINEAR)
-
-        # ── Detection: run YOLO every (skip+1) frames ─────────────────────────
-        # On skipped frames we reuse the previous detection list.
-        # DeepSORT's Kalman filter predicts box positions for the skipped frames,
-        # so tracking remains smooth even without fresh detections.
+        # ── Detection + tracking: only on every (skip+1)th frame ──────────────
+        # Everything expensive happens here: resize, YOLO, and DeepSORT's MobileNet embeddings.
+        # On the frames in between nothing is re-run; the boxes are moved forward instead.
         if args.skip == 0 or frame_idx % (args.skip + 1) == 0:
-            cached_detections = detect_objects(small, model, args.conf, args.iou)
-
-        # ── Tracking: update DeepSORT with latest (or cached) detections ──────
-        # update_tracks() does three things internally:
-        #   1. Runs MobileNet on each detection crop → appearance embedding
-        #   2. Runs the Kalman filter to predict current positions of existing tracks
-        #   3. Hungarian algorithm matches predictions to detections (minimises cost)
-        tracks = tracker.update_tracks(cached_detections, frame=small)
+            small = cv2.resize(frame, (proc_w, proc_h), interpolation=cv2.INTER_LINEAR)
+            detections = detect_objects(small, model, args.conf, args.iou)
+            view.refresh(tracker.update_tracks(detections, frame=small))
+            last_det_idx = frame_idx
 
         # ── Draw on the FULL-RESOLUTION frame ─────────────────────────────────
-        # Compute scale factors: how much bigger is the original vs inference frame?
-        # e.g. 3840/960 = 4.0 → every coordinate must be multiplied by 4
-        sx    = frame_w / proc_w
-        sy    = frame_h / proc_h
-        frame = draw_tracks(frame, tracks, model.names, sx=sx, sy=sy)
+        boxes = view.boxes(frame_idx - last_det_idx, args.skip)
+        frame = draw_tracks(frame, boxes)
 
         # Count only confirmed (active) tracks for the HUD display
-        active_tracks = sum(1 for t in tracks if t.is_confirmed())
+        active_tracks = len(boxes)
         frame = draw_hud(frame, fps_smooth, active_tracks, source_label)
 
         # ── Display and optionally save ───────────────────────────────────────

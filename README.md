@@ -7,7 +7,9 @@
 
 ```
 object_tracker/
-├── main.py            ← Main script
+├── main.py            ← Main script (video loop, YOLO, DeepSORT)
+├── tracking.py        ← Box extrapolation, colours (no torch needed)
+├── tests/             ← Tests
 ├── requirements.txt   ← Dependencies
 └── README.md          ← This file
 ```
@@ -45,13 +47,63 @@ python main.py --source video.mp4 --save
 
 ---
 
-## 🏃 Speed vs Accuracy Trade-offs
+## 🏃 Speed
 
-| Model | Size | Speed (CPU) | Speed (GPU) | Accuracy |
-|-------|------|-------------|-------------|----------|
-| `yolov8n.pt` | 6 MB | ~15 FPS | ~100+ FPS | Good |
-| `yolov8s.pt` | 22 MB | ~8 FPS | ~80 FPS | Better |
-| `yolov8m.pt` | 52 MB | ~4 FPS | ~60 FPS | Best |
+Measured on 2 CPU cores, no GPU, `yolov8n.pt`, a 200-frame 1000×720 clip with about 3 objects per frame:
+
+| | Before | After |
+|---|---|---|
+| Time per frame, default `--skip 9` | 91 ms (about 11 FPS) | 15.5 ms (about 65 FPS) |
+| Time per frame, `--skip 0` | 154 ms | 160 ms (unchanged, YOLO dominates) |
+
+YOLO time per detection run on the same machine: `yolov8n.pt` 61 ms, `yolov8s.pt` 171 ms. Other
+models and GPU speeds have not been measured. They depend heavily on your hardware, so the old
+table of FPS figures was removed rather than kept unverified.
+
+### What changed and why it is faster
+
+Before, the tracker was given the cached detections on **every** frame, so DeepSORT's appearance
+network (MobileNet) re-ran on every frame even though YOLO ran only every 10th. Now the tracker is
+stepped once per YOLO run. On the frames in between, each box is moved forward with the tracker's
+velocity estimate and nothing is recomputed.
+
+### Accuracy
+
+Compared against running YOLO on every frame of the same clip (steady state, after a 40-frame
+warm-up, `--skip 9`):
+
+| | Before | After |
+|---|---|---|
+| Box overlap (IoU) with per-frame detections, YOLO frames | 0.75 | 0.92 |
+| Box overlap (IoU), frames between YOLO runs | 0.72 | 0.80 |
+| Drawn boxes that match a real detection (IoU ≥ 0.5) | 63% | 76% |
+| Separate track IDs for the same objects (fewer is better) | 8 | 6 |
+
+Before, every track was pulled back to its last detection on each frame, so boxes stood still and
+then jumped. This is one synthetic clip (a real photo panned at constant speed), which suits
+extrapolation, so expect a smaller gain on erratic motion.
+
+**One trade-off:** a new object must now be seen in two YOLO runs before its box is shown (with
+`--skip 9` that is about 10 frames after it appears). Before, a single detection was shown after
+3 frames, which also meant a one-off false detection was displayed for about a second.
+
+### Other fixes
+
+- **Startup crash on current PyTorch.** With PyTorch 2.6 or newer, `DeepSort(embedder="mobilenet")`
+  failed at startup with an `UnpicklingError`. Fixed.
+- Box colours were different on every run (Python randomises `hash()` of strings). They are now
+  stable per class.
+- Labels for objects at the top edge of the frame were drawn off-screen. They now stay visible.
+- PyTorch's thread count is set to the number of CPU cores (it was fixed at 8).
+
+## 🧪 Tests
+
+```bash
+pip install numpy pytest
+python -m pytest            # logic tests; the torch test skips itself if torch is not installed
+```
+
+With `torch` and `deep-sort-realtime` installed the test suite also starts a real tracker.
 
 ---
 
