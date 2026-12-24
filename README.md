@@ -3,6 +3,23 @@
 
 ---
 
+## 🧠 How It Works
+
+```mermaid
+flowchart LR
+    V[Webcam or video] --> Q{Detection frame?}
+    Q -- yes --> Y[YOLOv8 finds objects]
+    Y --> D[DeepSORT matches them<br/>to existing tracks]
+    Q -- no --> E[Move each box forward<br/>with its estimated speed]
+    D --> O[Draw boxes and IDs]
+    E --> O
+    O --> S[Screen or output.mp4]
+```
+
+YOLO and DeepSORT are the slow parts, so they run only on some frames (`--skip`).
+
+---
+
 ## 📁 Project Structure
 
 ```
@@ -120,3 +137,7 @@ With `torch` and `deep-sort-realtime` installed the test suite also starts a rea
 - YOLOv8 weights download automatically on first run (~6 MB for nano)
 - DeepSORT's MobileNet embedder also downloads on first run
 - Output saved as `output.mp4` in the project folder when `--save` is used
+
+## License
+
+MIT. See [LICENSE](LICENSE).
